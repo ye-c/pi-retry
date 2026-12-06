@@ -68,6 +68,12 @@ const RETRY_CANCELLED_EVENT = "pi-retry:cancelled";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _agent: Agent | null = null;
 
+// The live AgentSession that currently owns the run. Waiting on it (instead of
+// only on the Agent) observes the full session run state — queued follow-ups
+// included — so a single settled low-level run cannot be mistaken for the
+// whole session going idle.
+let _session: AgentSession | null = null;
+
 // `Agent.prototype.subscribe` alone is NOT a reliable capture point: every
 // Agent created in the process (subagents, nested tool agents) subscribes too,
 // so the last subscriber wins and `_agent` can point at an unrelated agent.
@@ -77,7 +83,10 @@ let _agent: Agent | null = null;
 // session that actually owns the run.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function refreshAgent(session: any): void {
-  if (session?.agent) _agent = session.agent;
+  if (session?.agent) {
+    _agent = session.agent;
+    _session = session;
+  }
 }
 
 const _origSubscribe = Agent.prototype.subscribe as (...args: any[]) => any;
@@ -772,13 +781,18 @@ export default function (pi: ExtensionAPI) {
 
         const currentError = getLastError(agent);
 
-        removeErrorFromAgentState(agent);
-
         attempt++;
         const delay = calculateDelay(attempt, currentError);
 
         // Notify the user about the upcoming retry attempt.
         _notifyRetryAttempt(attempt, delay, currentError);
+
+        // Snapshot the transcript tail before sleeping: the trailing error
+        // message is deliberately left in the live transcript across the
+        // backoff, so it doubles as the evidence for the post-sleep re-check.
+        // (When the tail is already unreadable — legacy callers that only
+        // journal the error — there is nothing to compare against.)
+        const kindBeforeSleep = getHiddenTurnKind(agent);
 
         // Interruptible sleep with backoff BEFORE the retry attempt.
         // Polls _userAborted and _sessionGeneration every 100ms so ESC
@@ -790,6 +804,31 @@ export default function (pi: ExtensionAPI) {
           myInputGeneration,
         );
         if (interrupted || _inputGeneration !== myInputGeneration) return;
+
+        // Backoff windows reach 60s, so the session can heal on its own before
+        // we ever wake up: a follow-up turn succeeds, compaction retries, or
+        // the caller clears the error. Sending a retry trigger then queues a
+        // phantom turn behind a healthy one, which re-runs the request a second
+        // time. Re-read the transcript tail and bail out if it moved.
+        const kindAfterSleep = getHiddenTurnKind(agent);
+        if (kindAfterSleep !== hiddenTurnKind) {
+          // Healed: the tail is no longer an error/length/empty turn. If the
+          // snapshot showed a hidden turn that has since disappeared, mark the
+          // loop complete; a vanished tail with no prior evidence is just an
+          // unreadable transcript, so fall through and retry as before.
+          if (!kindAfterSleep && kindBeforeSleep) didRetryComplete = true;
+          if (kindAfterSleep || kindBeforeSleep) return;
+        }
+
+        // AgentSession owns the queues. A pending follow-up or steering message
+        // is the next turn already; stacking a retry trigger on top of it makes
+        // the trigger replay after that turn succeeds (deliverAs followUp).
+        if (agent.hasQueuedMessages?.()) return;
+
+        // Drop the error message only now — immediately before the trigger is
+        // queued — so an interrupted or abandoned backoff leaves live state as
+        // it found it.
+        removeErrorFromAgentState(agent);
 
         try {
           pi.sendMessage(
@@ -811,10 +850,15 @@ export default function (pi: ExtensionAPI) {
           );
 
           // sendMessage is fire-and-forget, but AgentSession publishes the
-          // low-level run synchronously before returning. Waiting on Agent
-          // keeps this retry loop intact without bypassing session state.
+          // low-level run synchronously before returning. Prefer the session's
+          // own idle wait: the Agent settles as soon as its single run ends,
+          // while the session may still be draining queued turns.
           await Promise.resolve();
-          await agent.waitForIdle();
+          if (_session?.waitForIdle) {
+            await _session.waitForIdle();
+          } else {
+            await agent.waitForIdle();
+          }
         } catch {
           return;
         }

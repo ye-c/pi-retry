@@ -29,6 +29,9 @@ interface MockAgentInstance {
   listeners: Set<Function>;
   waitForIdle: ReturnType<typeof vi.fn>;
   prompt: ReturnType<typeof vi.fn>;
+  // Optional on purpose: pre-fix mocks and older Agents do not expose it, and
+  // the retry loop guards with an optional call.
+  hasQueuedMessages?: () => boolean;
   state: { isStreaming: boolean; messages: any[] };
   subscribe(listener: Function): () => boolean;
   _setIsStreaming(val: boolean): void;
@@ -656,6 +659,94 @@ describe("error message removal from agent state", () => {
         );
         expect(assistants.some((m: any) => m.stopReason === "stop")).toBe(true);
       }
+    } finally {
+      restore();
+    }
+  });
+});
+
+// ── Bug: phantom retry injected after the session already recovered ──
+
+const CONNECTION_ERROR_MESSAGE = {
+  role: "assistant",
+  stopReason: "error",
+  errorMessage: "Connection error",
+  content: [],
+};
+
+describe("no spurious retry after the session recovered", () => {
+  it("exits instead of sending a retry when the error clears during backoff", async () => {
+    const { handlers, agent, sendMessage, restore } = await setup({
+      messages: [{ ...CONNECTION_ERROR_MESSAGE }],
+    });
+    try {
+      fireAgentEndAsync(handlers, [errorEntry("Connection error")]);
+
+      // Mid-backoff (attempt 1 sleeps 2s) the transcript moves on by itself:
+      // a follow-up turn or a compaction retry produced a real answer.
+      await advanceThroughRetry(500);
+      agent.state.messages = [
+        { role: "assistant", stopReason: "stop", content: [] },
+      ];
+
+      await advanceThroughRetry(60000);
+
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(agent.prompt).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  it("does not stack a retry trigger onto a pending queued message", async () => {
+    const { handlers, agent, sendMessage, restore } = await setup({
+      messages: [{ ...CONNECTION_ERROR_MESSAGE }],
+    });
+    try {
+      // The user's follow-up (or a steer) is already queued and will be
+      // consumed as the next turn — a retry trigger would replay after it.
+      agent.hasQueuedMessages = vi.fn(() => true);
+
+      fireAgentEndAsync(handlers, [errorEntry("Connection error")]);
+      await advanceThroughRetry(60000);
+
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(agent.prompt).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  });
+
+  it("sends exactly one retry when the queued turn succeeds in the same run", async () => {
+    let queued = false;
+    let promptCount = 0;
+    const { handlers, agent, sendMessage, restore } = await setup({
+      messages: [{ ...CONNECTION_ERROR_MESSAGE }],
+      prompt: vi.fn(() => {
+        promptCount++;
+        // Same run: the retry trigger was delivered as a follow-up, the turn
+        // then stops successfully, and a user follow-up is now pending.
+        queued = true;
+        agent.state.messages = [
+          { role: "assistant", stopReason: "stop", content: [] },
+        ];
+        return Promise.resolve();
+      }),
+    });
+    try {
+      agent.hasQueuedMessages = vi.fn(() => queued);
+
+      fireAgentEndAsync(handlers, [errorEntry("Connection error")]);
+
+      // Attempt 1 backoff: 2s, then the single retry trigger goes out.
+      await advanceThroughRetry(3000);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(promptCount).toBe(1);
+
+      // Nothing after the successful stop — no phantom second trigger.
+      await advanceThroughRetry(120000);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(promptCount).toBe(1);
     } finally {
       restore();
     }
