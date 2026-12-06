@@ -64,16 +64,41 @@ const RETRY_CANCELLED_EVENT = "pi-retry:cancelled";
  *     user abort, or hitting the retry cap the loop exits.
  */
 
-// Capture the live Agent instance when AgentSession subscribes to it.
-// subscribe() is called during AgentSession construction — fires on both
-// fresh sessions and session resumes.
+// The live Agent of the session that is currently running.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _agent: Agent | null = null;
 
+// `Agent.prototype.subscribe` alone is NOT a reliable capture point: every
+// Agent created in the process (subagents, nested tool agents) subscribes too,
+// so the last subscriber wins and `_agent` can point at an unrelated agent.
+// When that happens `getLastError()` reads the wrong transcript, sees no error,
+// and the retry loop exits as if the turn had succeeded — a silent no-retry.
+// Authoritative refresh therefore happens on AgentSession, where `this` is the
+// session that actually owns the run.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function refreshAgent(session: any): void {
+  if (session?.agent) _agent = session.agent;
+}
+
 const _origSubscribe = Agent.prototype.subscribe as (...args: any[]) => any;
 Agent.prototype.subscribe = function (this: Agent, ...args: any[]) {
-  _agent = this;
+  // Bootstrap only — overwritten by refreshAgent() before any retry decision.
+  if (!_agent) _agent = this;
   return _origSubscribe.apply(this, args);
+};
+
+// Runs immediately before extension handlers receive the event, so `_agent` is
+// already correct when pi-retry's agent_end handler inspects it below.
+const _origEmitExtensionEvent = (AgentSession.prototype as any)
+  ._emitExtensionEvent;
+(AgentSession.prototype as any)._emitExtensionEvent = function (
+  this: any,
+  event: any,
+) {
+  if (event?.type === "agent_end" || event?.type === "turn_end") {
+    refreshAgent(this);
+  }
+  return _origEmitExtensionEvent.call(this, event);
 };
 
 // Monkey-patch AgentSession._prepareRetry to suppress the built-in retry
@@ -94,6 +119,7 @@ const _origPrepareRetry = (AgentSession.prototype as any)._prepareRetry;
   this: any,
   message: any,
 ) {
+  refreshAgent(this);
   if (_continueInProgress && _continueInputGeneration === _inputGeneration) {
     return Promise.resolve(false);
   }
@@ -187,9 +213,12 @@ function interruptibleSleep(
 // Same technique used by the built-in retry in _prepareRetry — the error
 // message stays in the session journal for history but is removed from the
 // agent's live transcript so the LLM receives a clean context on retry.
-function getLastError(): string | undefined {
-  if (!_agent) return undefined;
-  const messages = _agent.state.messages;
+// These three helpers take the agent as a parameter instead of reading the
+// module-level `_agent`: a retry loop must stay bound to the agent it started
+// with, even if `_agent` is repointed by a concurrent session mid-loop.
+function getLastError(agent: Agent | null): string | undefined {
+  if (!agent) return undefined;
+  const messages = agent.state.messages;
   const lastMsg = messages[messages.length - 1];
   if (lastMsg?.role === "assistant" && lastMsg.stopReason === "error") {
     return lastMsg.errorMessage;
@@ -197,20 +226,20 @@ function getLastError(): string | undefined {
   return undefined;
 }
 
-function removeErrorFromAgentState(): void {
-  if (!_agent) return;
-  const messages = _agent.state.messages;
+function removeErrorFromAgentState(agent: Agent | null): void {
+  if (!agent) return;
+  const messages = agent.state.messages;
   const lastMsg = messages[messages.length - 1];
   if (lastMsg?.role === "assistant" && lastMsg.stopReason === "error") {
-    _agent.state.messages = messages.slice(0, -1);
+    agent.state.messages = messages.slice(0, -1);
   }
 }
 
 type HiddenTurnKind = "retry" | "continue" | "empty";
 
-function getHiddenTurnKind(): HiddenTurnKind | null {
-  if (!_agent) return null;
-  const messages = _agent.state.messages;
+function getHiddenTurnKind(agent: Agent | null): HiddenTurnKind | null {
+  if (!agent) return null;
+  const messages = agent.state.messages;
   const lastMsg = messages[messages.length - 1];
   if (lastMsg?.role !== "assistant") return null;
   if (lastMsg.stopReason === "error") return "retry";
@@ -651,7 +680,17 @@ export default function (pi: ExtensionAPI) {
   // agent.state.messages so the LLM receives a clean context (same
   // technique as the built-in retry's _prepareRetry).
   async function triggerInvisibleContinue(initialKind: HiddenTurnKind) {
-    if (!_agent) return;
+    // Bind the loop to one agent. Never re-read `_agent` inside the loop: a
+    // subagent or another session finishing mid-loop would otherwise swap the
+    // transcript out from under us.
+    const agent = _agent;
+    if (!agent) {
+      _notifyFn?.(
+        "pi-retry: lost the agent handle, cannot auto-retry. Use /retry to retry manually.",
+        "error",
+      );
+      return;
+    }
 
     // Guard: if the user aborted, do not queue another retry turn.
     if (_userAborted) return;
@@ -673,7 +712,7 @@ export default function (pi: ExtensionAPI) {
     try {
       // Wait for the current run to finish (activeRun resolves in
       // finishRun() after agent_end listeners return).
-      await _agent.waitForIdle();
+      await agent.waitForIdle();
 
       // Re-check after waitForIdle: the user may have aborted or the
       // session may have changed while we were waiting.
@@ -731,9 +770,9 @@ export default function (pi: ExtensionAPI) {
           emptyNudges++;
         }
 
-        const currentError = getLastError();
+        const currentError = getLastError(agent);
 
-        removeErrorFromAgentState();
+        removeErrorFromAgentState(agent);
 
         attempt++;
         const delay = calculateDelay(attempt, currentError);
@@ -775,7 +814,7 @@ export default function (pi: ExtensionAPI) {
           // low-level run synchronously before returning. Waiting on Agent
           // keeps this retry loop intact without bypassing session state.
           await Promise.resolve();
-          await _agent.waitForIdle();
+          await agent.waitForIdle();
         } catch {
           return;
         }
@@ -791,7 +830,7 @@ export default function (pi: ExtensionAPI) {
 
         // The hidden AgentSession turn completed. Both errors and output
         // length stops need another turn; all other terminal states are done.
-        hiddenTurnKind = getHiddenTurnKind();
+        hiddenTurnKind = getHiddenTurnKind(agent);
         if (!hiddenTurnKind) {
           didRetryComplete = true;
           return;

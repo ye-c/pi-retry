@@ -189,6 +189,46 @@ describe("triggerInvisibleContinue retry loop", () => {
     }
   });
 
+  it("keeps retrying when another Agent subscribes mid-loop (subagent clobber)", async () => {
+    // Regression: `_agent` used to be a single module-level slot written by
+    // `Agent.prototype.subscribe`. A subagent (or any other Agent created in
+    // the process) subscribing mid-loop repointed it, so the loop then read the
+    // wrong transcript, saw no error, and exited as if the turn had succeeded.
+    const rateLimitError =
+      '429: {"type":"rate_limit_error","code":"429003","message":"Token usage exceeds the current model TPM (tokens per minute) limit 2000000."}';
+    const errorMessage = {
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: rateLimitError,
+      content: [],
+    };
+
+    const { handlers, sendMessage, restore } = await setup({
+      messages: [errorMessage],
+      prompt: vi.fn(async () => {
+        // Pretend the retried turn fails again the same way.
+        activeMockAgent!.state.messages = [{ ...errorMessage }];
+      }),
+    });
+    try {
+      fireAgentEndAsync(handlers, [errorEntry(rateLimitError)]);
+
+      // Another Agent subscribes before the loop even gets to inspect state.
+      const { Agent } = await import("@earendil-works/pi-agent-core");
+      Agent.prototype.subscribe.call(createMockAgent(), vi.fn());
+
+      // Attempt 1 uses the 20s rate-limit backoff.
+      await advanceThroughRetry(21000);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      // Attempt 2 uses the 40s backoff and must still be issued.
+      await advanceThroughRetry(41000);
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+    } finally {
+      restore();
+    }
+  });
+
   it("does not monkey-patch Agent.continue", async () => {
     const { origContinue, restore } = await setup();
     try {
