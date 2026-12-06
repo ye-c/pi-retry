@@ -22,6 +22,7 @@ This extension automatically detects and retries **all** errors by default, with
 | Error Type | Retry Behavior | Use Case |
 | ------------ | ---------------- | ---------- |
 | **Any retryable error** (catch-all) | **Up to 10 attempts** with capped backoff | Everything else — provider hiccups, stream exhaustion, credit issues, unknown errors |
+| **Rate limits / TPM / RPM** | **Up to 10 attempts** with rate limit backoff (20s base delay or explicit retry-after) | HTTP 429, TPM token limits (e.g. Tencent Cloud 2000000 TPM), RPM limits, throttling — waits out rolling minute window instead of rapid retries |
 | HTTP 400/413 | **Up to 10 attempts** with capped backoff, NO compaction | Transient context overflow that might resolve |
 | Credit / payment errors | **Up to 10 attempts** with capped backoff | "Not Enough Credits", insufficient balance, 402 — top up and the retry loop auto-resumes |
 | **Quota / session-limit / budget exhaustion** | **Not retried** — notify + stop | "You've hit your limit", `insufficient_quota`, "out of budget", `ExceededBudget` / `budget_exceeded`, suspended accounts |
@@ -121,13 +122,22 @@ Once loaded, the extension **automatically** detects and retries all errors.
 
 ## Configuration
 
-Edit the constants at the top of `retry.ts`:
+Edit the constants in `src/retry-logic.ts`:
 
 ```typescript
-const BASE_DELAY_MS = 2000;        // Start with 2 seconds
-const MAX_DELAY_MS = 60000;        // Cap at 60 seconds
-const BACKOFF_MULTIPLIER = 2;      // Double each time
-// Continuations use a hidden provider-valid custom message
+// Standard backoff (network drops, 400/413, unknown errors)
+export const DEFAULT_BACKOFF_CONFIG = {
+  baseDelayMs: 2000,   // Start with 2 seconds
+  maxDelayMs: 60000,   // Cap at 60 seconds
+  multiplier: 2,       // Double each time
+};
+
+// Rate limit / TPM / RPM backoff (waits out 1-minute token windows)
+export const RATE_LIMIT_BACKOFF_CONFIG = {
+  baseDelayMs: 20000,  // Start with 20 seconds (1/3 of rolling minute window)
+  maxDelayMs: 60000,   // Cap at 60 seconds (full minute window)
+  multiplier: 2,
+};
 ```
 
 ---

@@ -6,6 +6,8 @@ import {
   has400or413Error,
   hasCreditError,
   hasConnectionError,
+  hasRateLimitError,
+  isRateLimitError,
   hasRetryableError,
   isNonRetryableError,
   isSilencedError,
@@ -95,6 +97,12 @@ const _origPrepareRetry = (AgentSession.prototype as any)._prepareRetry;
   if (_continueInProgress && _continueInputGeneration === _inputGeneration) {
     return Promise.resolve(false);
   }
+  // Rate-limit errors (e.g. 429, TPM, RPM) require waiting out the window (20s+).
+  // Suppress built-in 3-attempt rapid retry (2s/4s/8s) so pi-retry's backoff loop
+  // handles it cleanly without premature failure notifications.
+  if (isRateLimitError(message?.errorMessage ?? "")) {
+    return Promise.resolve(false);
+  }
   return _origPrepareRetry.call(this, message);
 };
 
@@ -102,6 +110,7 @@ const _origPrepareRetry = (AgentSession.prototype as any)._prepareRetry;
 const state400 = new RetryState();
 const stateCredit = new RetryState();
 const stateConnection = new RetryState();
+const stateRateLimit = new RetryState();
 const stateOther = new RetryState();
 
 // Max_tokens continuation state (indefinite — no cap needed)
@@ -178,6 +187,16 @@ function interruptibleSleep(
 // Same technique used by the built-in retry in _prepareRetry — the error
 // message stays in the session journal for history but is removed from the
 // agent's live transcript so the LLM receives a clean context on retry.
+function getLastError(): string | undefined {
+  if (!_agent) return undefined;
+  const messages = _agent.state.messages;
+  const lastMsg = messages[messages.length - 1];
+  if (lastMsg?.role === "assistant" && lastMsg.stopReason === "error") {
+    return lastMsg.errorMessage;
+  }
+  return undefined;
+}
+
 function removeErrorFromAgentState(): void {
   if (!_agent) return;
   const messages = _agent.state.messages;
@@ -221,6 +240,7 @@ export default function (pi: ExtensionAPI) {
       state400.reset();
       stateCredit.reset();
       stateConnection.reset();
+      stateRateLimit.reset();
       stateOther.reset();
       stateContinuation.endContinuation();
       stateEmptyStop.endContinuation();
@@ -235,6 +255,7 @@ export default function (pi: ExtensionAPI) {
         state400.succeed();
         stateCredit.succeed();
         stateConnection.succeed();
+        stateRateLimit.succeed();
         stateOther.succeed();
         stateContinuation.complete();
         stateEmptyStop.complete();
@@ -338,6 +359,8 @@ export default function (pi: ExtensionAPI) {
         state = stateCredit;
       } else if (category === "connection") {
         state = stateConnection;
+      } else if (isRateLimitError(errorMsg)) {
+        state = stateRateLimit;
       } else {
         state = stateOther;
       }
@@ -400,6 +423,12 @@ export default function (pi: ExtensionAPI) {
         status += `  Is retrying: ${stateConnection.getIsRetrying()}\n`;
         status += `  Last error: ${stateConnection.getLastErrorMessage().substring(0, 100) || "None"}\n\n`;
 
+        // Rate limit state
+        status += "Rate Limit / TPM Errors:\n";
+        status += `  Current attempt: ${stateRateLimit.getAttempt()}\n`;
+        status += `  Is retrying: ${stateRateLimit.getIsRetrying()}\n`;
+        status += `  Last error: ${stateRateLimit.getLastErrorMessage().substring(0, 100) || "None"}\n\n`;
+
         // Other / catch-all state
         status += "Other Errors (catch-all):\n";
         status += `  Current attempt: ${stateOther.getAttempt()}\n`;
@@ -420,7 +449,7 @@ export default function (pi: ExtensionAPI) {
 
         // Config
         status += "Configuration:\n";
-        status += `  Base delay: 2000ms\n`;
+        status += `  Base delay: 2000ms (rate limits / TPM: 20000ms)\n`;
         status += `  Max delay: 60000ms\n`;
         status += `  Backoff multiplier: 2\n`;
         status += `  Retry loop: error retries capped at ${MAX_RETRIES} attempts (continuation for max_tokens is uncapped)\n\n`;
@@ -444,6 +473,7 @@ export default function (pi: ExtensionAPI) {
         state400.reset();
         stateCredit.reset();
         stateConnection.reset();
+        stateRateLimit.reset();
         stateOther.reset();
         stateContinuation.reset();
         stateEmptyStop.reset();
@@ -525,6 +555,13 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      if (hasRateLimitError(lastAssistant)) {
+        ctx.ui.notify("Manually retrying rate limit error...", "info");
+        stateRateLimit.reset();
+        void triggerInvisibleContinue("retry");
+        return;
+      }
+
       // Catch-all: any other retryable error
       if (hasRetryableError(lastAssistant)) {
         ctx.ui.notify("Manually retrying error...", "info");
@@ -551,6 +588,7 @@ export default function (pi: ExtensionAPI) {
     state400.reset();
     stateCredit.reset();
     stateConnection.reset();
+    stateRateLimit.reset();
     stateOther.reset();
     stateContinuation.reset();
     stateEmptyStop.reset();
@@ -693,13 +731,15 @@ export default function (pi: ExtensionAPI) {
           emptyNudges++;
         }
 
+        const currentError = getLastError();
+
         removeErrorFromAgentState();
 
         attempt++;
-        const delay = calculateDelay(attempt);
+        const delay = calculateDelay(attempt, currentError);
 
         // Notify the user about the upcoming retry attempt.
-        _notifyRetryAttempt(attempt, delay);
+        _notifyRetryAttempt(attempt, delay, currentError);
 
         // Interruptible sleep with backoff BEFORE the retry attempt.
         // Polls _userAborted and _sessionGeneration every 100ms so ESC
@@ -791,10 +831,21 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  function _notifyRetryAttempt(attempt: number, delayMs: number) {
+  function _notifyRetryAttempt(
+    attempt: number,
+    delayMs: number,
+    errorMsg?: string,
+  ) {
     if (_notifyFn) {
       const duration = formatDuration(delayMs);
-      _notifyFn(`Retry attempt ${attempt} (backoff ${duration})...`, "info");
+      if (errorMsg && isRateLimitError(errorMsg)) {
+        _notifyFn(
+          `Rate limit (TPM/RPM) exceeded — retry attempt ${attempt} (waiting ${duration})...`,
+          "info",
+        );
+      } else {
+        _notifyFn(`Retry attempt ${attempt} (backoff ${duration})...`, "info");
+      }
     }
   }
 

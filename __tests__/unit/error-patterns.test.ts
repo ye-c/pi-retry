@@ -8,6 +8,8 @@ import {
   has400or413Error,
   hasCreditError,
   hasConnectionError,
+  hasRateLimitError,
+  isRateLimitError,
   hasRetryableError,
   isNonRetryableError,
   isSilencedError,
@@ -1023,5 +1025,89 @@ describe("quota patterns do not false-positive on transient/balance errors", () 
     );
     expect(hasQuotaExhaustedError(msg)).toBe(false);
     expect(hasRetryableError(msg)).toBe(true);
+  });
+});
+
+describe("isRateLimitError and hasRateLimitError", () => {
+  const createAssistantError = (errorMessage: string): AgentMessage =>
+    ({
+      role: "assistant",
+      stopReason: "error",
+      errorMessage,
+      content: [],
+    }) as unknown as AgentMessage;
+
+  it("detects Tencent Cloud 429003 TPM rate limit error", () => {
+    const tencentError = `Error: 429:
+ {"type":"rate_limit_error","code":"429003","message":"Token usage exceeds the current model TPM (tokens per minute) limit 2000000. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.","message_zh":"Token 使用量超过当前模型 TPM（每分钟 Token 数）阈值 2000000，请降低访问频率或联系腾讯云售后申请更高限额。","source":"gateway","request_id":"c68d1b6a-dc93-4550-a0eb-edd4b1807753"}`;
+
+    expect(isRateLimitError(tencentError)).toBe(true);
+    expect(hasRateLimitError(createAssistantError(tencentError))).toBe(true);
+    expect(hasRetryableError(createAssistantError(tencentError))).toBe(true);
+  });
+
+  it("detects Chinese rate limit and TPM/RPM phrasing", () => {
+    expect(
+      isRateLimitError(
+        "Token 使用量超过当前模型 TPM（每分钟 Token 数）阈值 2000000，请降低访问频率",
+      ),
+    ).toBe(true);
+    expect(isRateLimitError("触发访问频率限制，请降低访问频率")).toBe(true);
+    expect(isRateLimitError("请求频次过高，请稍后重试")).toBe(true);
+    expect(isRateLimitError("每分钟请求数已达上限")).toBe(true);
+  });
+
+  it("detects standard 429, rate limit, and RPM errors", () => {
+    expect(isRateLimitError("HTTP 429 Too Many Requests")).toBe(true);
+    expect(isRateLimitError("Rate limit exceeded")).toBe(true);
+    expect(isRateLimitError("Rate Limit Reached")).toBe(true);
+    expect(isRateLimitError("Model TPM limit reached")).toBe(true);
+    expect(isRateLimitError("Requests per minute (RPM) limit reached")).toBe(
+      true,
+    );
+    expect(
+      isRateLimitError(
+        "Allocated quota exceeded, please increase your quota limit",
+      ),
+    ).toBe(true);
+  });
+
+  it("returns false for non-rate-limit errors", () => {
+    expect(isRateLimitError("Connection error: socket hang up")).toBe(false);
+    expect(isRateLimitError("400 Bad Request")).toBe(false);
+    expect(isRateLimitError("Not Enough Credits")).toBe(false);
+    expect(isRateLimitError("Unknown error")).toBe(false);
+  });
+
+  it("returns false for hard quota/budget exhaustion errors (they are not transient rate limits)", () => {
+    // OpenRouter daily free pool hard cap
+    expect(
+      isRateLimitError(
+        "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day",
+      ),
+    ).toBe(false);
+
+    // Codex backend 429 usage limit reached
+    expect(
+      isRateLimitError(
+        "HTTP 429: The usage limit has been reached (error.type=usage_limit_reached)",
+      ),
+    ).toBe(false);
+
+    // 5-hour window cap
+    expect(
+      isRateLimitError(
+        "HTTP 429: Usage limit reached for 5 hour. Your limit will reset at 2026-05-30 22:00:45",
+      ),
+    ).toBe(false);
+  });
+
+  it("hasRateLimitError returns false for non-error messages", () => {
+    const normalMsg = {
+      role: "assistant",
+      stopReason: "stop",
+      content: [],
+    } as unknown as AgentMessage;
+    expect(hasRateLimitError(normalMsg)).toBe(false);
   });
 });

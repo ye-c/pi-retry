@@ -263,6 +263,42 @@ export function hasConnectionError(message: AgentMessage): boolean {
  return CONNECTION_ERROR_PATTERNS.some((p) => p.test(message.errorMessage!));
 }
 
+export const RATE_LIMIT_PATTERNS = [
+  /rate[-_\s]*limit/i,
+  /too\s*many\s*requests/i,
+  /\b429\b/,
+  /429\d{3}/, // e.g. 429003
+  /\b(?:TPM|RPM)\b/i,
+  /tokens?\s*per\s*minute/i,
+  /requests?\s*per\s*minute/i,
+  /每分钟\s*(?:Token|请求)/i,
+  /降低访问频率/i,
+  /访问频率.*限制/i,
+  /请求频(?:次|率)过高/i,
+  /throttl(?:ing|ed)/i,
+  /slow\s*down/i,
+  /rate\s*increased\s*too\s*quickly/i,
+  /allocated\s*quota\s*exceeded/i, // Alibaba TPM rate limit
+];
+
+/**
+ * Returns true if error message indicates transient rate limiting or TPM/RPM throttling,
+ * but NOT a hard quota/budget exhaustion cap (which resets in hours/days).
+ */
+export function isRateLimitError(errorMessage: string): boolean {
+  if (!errorMessage) return false;
+  if (QUOTA_EXHAUSTED_PATTERNS.some((p) => p.test(errorMessage))) {
+    return false;
+  }
+  return RATE_LIMIT_PATTERNS.some((p) => p.test(errorMessage));
+}
+
+export function hasRateLimitError(message: AgentMessage): boolean {
+  if (!isAssistantMessage(message)) return false;
+  if (message.stopReason !== "error" || !message.errorMessage) return false;
+  return isRateLimitError(message.errorMessage);
+}
+
 /**
  * Returns true for an error assistant message whose errorMessage indicates a
  * context-overflow (input exceeded the model's context window).

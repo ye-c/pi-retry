@@ -968,6 +968,26 @@ describe("smoke: built-in retry suppression", () => {
       restore();
     }
   });
+
+  it("_prepareRetry returns false for rate-limit / TPM errors to prevent rapid built-in retries", async () => {
+    const { restore } = await setup();
+    try {
+      const { AgentSession } = await import("@earendil-works/pi-coding-agent");
+      const prepareRetry = (AgentSession.prototype as any)._prepareRetry;
+
+      const tencentError = {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage:
+          'Error: 429: {"type":"rate_limit_error","code":"429003","message":"Token usage exceeds the current model TPM (tokens per minute) limit 2000000. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit."}',
+      };
+
+      const result = await prepareRetry.call({}, tencentError);
+      expect(result).toBe(false);
+    } finally {
+      restore();
+    }
+  });
 });
 
 // ── Critical: ESC and /new responsiveness ──

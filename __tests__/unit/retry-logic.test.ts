@@ -7,9 +7,11 @@ import {
   calculateDelay,
   formatDuration,
   getLastAssistantMessage,
+  parseRetryAfterMs,
   RetryState,
   ContinuationState,
   DEFAULT_BACKOFF_CONFIG,
+  RATE_LIMIT_BACKOFF_CONFIG,
   type BackoffConfig,
 } from '../../src/retry-logic.js';
 
@@ -47,6 +49,71 @@ describe('calculateDelay', () => {
       multiplier: 2,
     };
     expect(calculateDelay(1, config)).toBe(5000);
+  });
+
+  it('uses rate-limit backoff (20s base delay) for Tencent Cloud TPM error', () => {
+    const tencentError = `Error: 429:
+ {"type":"rate_limit_error","code":"429003","message":"Token usage exceeds the current model TPM (tokens per minute) limit 2000000. Please reduce the request frequency or contact Tencent Cloud support to request a higher limit.","message_zh":"Token 使用量超过当前模型 TPM（每分钟 Token 数）阈值 2000000，请降低访问频率或联系腾讯云售后申请更高限额。","source":"gateway","request_id":"c68d1b6a-dc93-4550-a0eb-edd4b1807753"}`;
+
+    expect(calculateDelay(1, tencentError)).toBe(20000);
+    expect(calculateDelay(2, tencentError)).toBe(40000);
+    expect(calculateDelay(3, tencentError)).toBe(60000); // capped at 60s
+  });
+
+  it('uses rate-limit backoff for general 429 and rate limit errors', () => {
+    expect(calculateDelay(1, 'HTTP 429: Too Many Requests')).toBe(20000);
+    expect(calculateDelay(1, 'Rate limit exceeded')).toBe(20000);
+    expect(calculateDelay(1, 'Token usage exceeds model TPM limit')).toBe(20000);
+    expect(calculateDelay(1, '请求频次过高，请降低访问频率')).toBe(20000);
+  });
+
+  it('uses standard backoff (2s base delay) for non-rate-limit errors', () => {
+    expect(calculateDelay(1, 'Connection error')).toBe(2000);
+    expect(calculateDelay(2, 'Connection error')).toBe(4000);
+    expect(calculateDelay(1, '400 Bad Request')).toBe(2000);
+    expect(calculateDelay(1, 'insufficient credits')).toBe(2000);
+  });
+
+  it('respects explicit retry-after delay when present in error message', () => {
+    expect(calculateDelay(1, 'Rate limit exceeded. Try again in 15s')).toBe(15000);
+    expect(calculateDelay(2, 'Rate limit exceeded. Try again in 15s')).toBe(15000);
+    expect(calculateDelay(1, 'retry-after: 25')).toBe(25000);
+    expect(calculateDelay(1, 'Your quota will reset after 8.5s')).toBe(8500);
+    expect(calculateDelay(1, 'Please wait 30 seconds before retrying')).toBe(30000);
+  });
+});
+
+describe('parseRetryAfterMs', () => {
+  it('parses retry-after header style', () => {
+    expect(parseRetryAfterMs('retry-after: 20')).toBe(20000);
+    expect(parseRetryAfterMs('retry_after: 30s')).toBe(30000);
+    expect(parseRetryAfterMs('retry-after=25s')).toBe(25000);
+    expect(parseRetryAfterMs('retry-after: 500ms')).toBe(500);
+  });
+
+  it('parses try again in phrasing', () => {
+    expect(parseRetryAfterMs('Please try again in 12s.')).toBe(12000);
+    expect(parseRetryAfterMs('try again in ~15s')).toBe(15000);
+    expect(parseRetryAfterMs('try again in 20 seconds')).toBe(20000);
+    expect(parseRetryAfterMs('try again in 1 minute')).toBe(60000);
+  });
+
+  it('parses resets after / in phrasing', () => {
+    expect(parseRetryAfterMs('quota will reset after 8.5s')).toBe(8500);
+    expect(parseRetryAfterMs('resets in 10s')).toBe(10000);
+    expect(parseRetryAfterMs('retry after 18 seconds')).toBe(18000);
+  });
+
+  it('parses JSON fields for retryDelay and quotaResetDelay', () => {
+    expect(parseRetryAfterMs('{"retryDelay": "20s"}')).toBe(20000);
+    expect(parseRetryAfterMs('{"quotaResetDelay": "500ms"}')).toBe(500);
+    expect(parseRetryAfterMs('{"retryDelay": 15}')).toBe(15000);
+  });
+
+  it('returns null when no explicit delay is in error message', () => {
+    expect(parseRetryAfterMs('Token usage exceeds current model TPM limit 2000000')).toBeNull();
+    expect(parseRetryAfterMs('Connection error')).toBeNull();
+    expect(parseRetryAfterMs('')).toBeNull();
   });
 });
 
@@ -180,6 +247,10 @@ describe('DEFAULT_BACKOFF_CONFIG', () => {
     expect(DEFAULT_BACKOFF_CONFIG.baseDelayMs).toBe(2000);
     expect(DEFAULT_BACKOFF_CONFIG.maxDelayMs).toBe(60000);
     expect(DEFAULT_BACKOFF_CONFIG.multiplier).toBe(2);
+
+    expect(RATE_LIMIT_BACKOFF_CONFIG.baseDelayMs).toBe(20000);
+    expect(RATE_LIMIT_BACKOFF_CONFIG.maxDelayMs).toBe(60000);
+    expect(RATE_LIMIT_BACKOFF_CONFIG.multiplier).toBe(2);
   });
 });
 
